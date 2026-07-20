@@ -1,6 +1,8 @@
-# og-meridian
+# Amerta
 
 **Fork of Meridian focused on VPS-ready Phase 1 LP strategy, Core/Satellite sizing, and operational hardening.**
+
+*Amerta* (अमृत) — nectar of immortality from the Samudra Manthan: liquidity as the ocean, this agent as the churn that harvests fees.
 
 Autonomous Meteora DLMM liquidity management agent for Solana, powered by LLMs.
 
@@ -21,7 +23,7 @@ This fork would not exist without their work on:
 - Telegram control surface
 - lessons, decision log, and HiveMind learning
 
-If you use **og-meridian**, please also star and support the [original Meridian repo](https://github.com/yunus-0x/meridian).
+If you use **Amerta**, please also star and support the [original Meridian repo](https://github.com/yunus-0x/meridian).
 
 ---
 

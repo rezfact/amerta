@@ -1,8 +1,8 @@
 {
-  "name": "og-meridian",
+  "name": "amerta",
   "version": "1.0.0",
   "type": "module",
-  "description": "Fork of Meridian: Phase 1 VPS-ready Meteora DLMM LP agent with Core/Satellite sizing",
+  "description": "Amerta — fork of Meridian: Phase 1 VPS-ready Meteora DLMM LP agent with Core/Satellite sizing",
   "main": "index.js",
   "bin": {
     "meridian": "cli.js"
