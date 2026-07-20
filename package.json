@@ -1,8 +1,8 @@
 {
-  "name": "dlmm-agent",
+  "name": "og-meridian",
   "version": "1.0.0",
   "type": "module",
-  "description": "Autonomous DLMM LP agent for Meteora on Solana",
+  "description": "Fork of Meridian: Phase 1 VPS-ready Meteora DLMM LP agent with Core/Satellite sizing",
   "main": "index.js",
   "bin": {
     "meridian": "cli.js"
@@ -15,8 +15,9 @@
     "pm2:restart": "pm2 restart meridian --update-env",
     "pm2:logs": "pm2 logs meridian --lines 100",
     "dev": "DRY_RUN=true node index.js",
-    "test": "npm run test:syntax",
+    "test": "npm run test:syntax && npm run test:unit",
     "test:syntax": "find . -path ./node_modules -prune -o -name '*.js' -exec node --check {} \\;",
+    "test:unit": "node --test test/*.test.js",
     "test:screen": "node test/test-screening.js",
     "test:agent": "DRY_RUN=true node test/test-agent.js",
     "postinstall": "node scripts/patch-anchor.js"

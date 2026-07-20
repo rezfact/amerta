@@ -1,8 +1,7 @@
 /**
  * signal-tracker.js — Stages screening signals for later attribution.
  *
- * Deploy-time persistence is not currently wired, so staged signals are
- * short-lived context rather than durable performance data.
+ * The selected pool's staged snapshot is persisted with the deployed position.
  */
 
 import { log } from "./logger.js";
@@ -32,7 +31,7 @@ function cleanupStale() {
  * Stage signals for a pool during screening.
  * Called after candidate data is loaded, before the LLM decides.
  * @param {string} poolAddress
- * @param {object} signals — { organic_score, fee_tvl_ratio, volume, mcap, holder_count, smart_wallets_present, narrative_quality, study_win_rate, hive_consensus, volatility }
+ * @param {object} signals — deploy-time screening metrics and allocation tier
  */
 export function stageSignals(poolAddress, signals) {
   cleanupStale();

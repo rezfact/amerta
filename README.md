@@ -1,10 +1,50 @@
-# Meridian
+# og-meridian
 
-**Autonomous Meteora DLMM liquidity management agent for Solana, powered by LLMs.**
+**Fork of Meridian focused on VPS-ready Phase 1 LP strategy, Core/Satellite sizing, and operational hardening.**
 
-**Links:** [Website](https://agentmeridian.xyz) | [Telegram](https://t.me/agentmeridian) | [X](https://x.com/meridian_agent)
+Autonomous Meteora DLMM liquidity management agent for Solana, powered by LLMs.
 
-Meridian runs continuous screening and management cycles, deploying capital into high-quality Meteora DLMM pools and closing positions based on live PnL, yield, and range data. It learns from every position it closes.
+**Upstream project:** [yunus-0x/meridian](https://github.com/yunus-0x/meridian) · [Website](https://agentmeridian.xyz) · [Telegram](https://t.me/agentmeridian) · [X](https://x.com/meridian_agent)
+
+This repository builds on Meridian’s agent harness (screening + management cycles, Telegram ops, HiveMind learning). It keeps that foundation and adds production packaging, stricter entry quality, and tiered position sizing for a small-wallet Contabo-style deployment.
+
+---
+
+## Credits & thanks
+
+Huge thanks to **[@yunus-0x](https://github.com/yunus-0x)** and the **Agent Meridian** team for open-sourcing Meridian.
+
+This fork would not exist without their work on:
+
+- the ReAct screening / management loop
+- Meteora DLMM tool wrappers and safety checks
+- Telegram control surface
+- lessons, decision log, and HiveMind learning
+
+If you use **og-meridian**, please also star and support the [original Meridian repo](https://github.com/yunus-0x/meridian).
+
+---
+
+## What this fork changes
+
+### Done
+
+- **Phase 1 strategy profile** — spot ranges via `deployDownsidePct` / `deployUpsidePct`, 2 slots, trailing scalp exits
+- **Core + Reduced Satellite allocation** — quality tiers with enforced sizes (Core `0.55 SOL`, Satellite `0.28 SOL`)
+- **Screening safety modules** — momentum/volatility guards, allowlist, post-loss cooldown, opportunity dedup, dynamic pool reentry
+- **DeepSeek-friendly screening** — `llmScreeningOnly`, prompt caching, static SCREENER system prompt
+- **Docker / VPS packaging** — `Dockerfile`, `docker-compose.vps.yml`, `VPS-CUTOVER.md`, persistent `meridian-data/` mounts
+- **Ops fixes** — corrected Telegram base-fee display, stronger deploy allowlist binding (tier + amount), unit tests for tier classification
+
+### In progress / next
+
+- **Asymmetric cooldown** — free(ish) re-entry after wins; stronger cooldown after losses (mock 3 variants first, then ship)
+- Strategy-lab historical universe replay (Dune) once datapoint limits allow
+- Persist post-loss screening cooldown across restarts
+- Timeframe-aware fee floors and profile materialization polish
+- Optional Evil Panda / DexScraper profile later (only after Phase 1 is stable)
+
+See also `STRATEGY-IMPROVEMENTS.md` and `VPS-CUTOVER.md`.
 
 ---
 
@@ -60,10 +100,12 @@ Agents are powered via **OpenRouter** and can be swapped for any compatible mode
 ### 1. Clone & install
 
 ```bash
-git clone https://github.com/yunus-0x/meridian
-cd meridian
+git clone https://github.com/<your-user>/og-meridian
+cd og-meridian
 npm install
 ```
+
+> Upstream source: `https://github.com/yunus-0x/meridian`
 
 ### 2. Run the setup wizard
 
@@ -133,6 +175,18 @@ npm install
 npm run pm2:start    # uses ecosystem.config.cjs — do NOT use "pm2 start index.js"
 pm2 save
 ```
+
+### Run with Docker Compose (VPS drop-in)
+
+For Contabo-style deploys that mount persistent JSON under `meridian-data/`:
+
+```bash
+mkdir -p meridian-data/logs
+cp user-config.example.json meridian-data/user-config.json
+docker compose -f docker-compose.vps.yml up -d --build
+```
+
+Cutover / rollback steps: [VPS-CUTOVER.md](VPS-CUTOVER.md).
 
 After `.env`, `user-config.json`, or code changes:
 
@@ -506,6 +560,17 @@ All fields are optional — defaults shown. Edit `user-config.json`.
 | `trailingDropPct` | `1.5` | Close when PnL drops this % from peak |
 | `strategy` | `bid_ask` | LP strategy: `spot`, `bid_ask`, or `curve` |
 
+### Core / Reduced Satellite allocation
+
+The `phase1` profile classifies every approved candidate deterministically:
+
+- **Core** — Fee/TVL `0.20–0.75`, volatility `≤2.5`, organic `≥70`; uses the
+  normal computed deploy amount (currently `0.55 SOL` on the VPS).
+- **Satellite** — Fee/TVL `0.35–0.75`, volatility `≤4`, organic `≥60`; uses
+  `satelliteAmountSol` (currently `0.28 SOL`).
+- Candidates outside both tiers are rejected. The executor binds each pool to
+  its approved tier and amount, so the LLM cannot increase Satellite sizing.
+
 ### Schedule
 
 | Field | Default | Description |
@@ -677,4 +742,4 @@ discord-listener/
 
 This software is provided as-is, with no warranty. Running an autonomous trading agent carries real financial risk — you can lose funds. Always start with `DRY_RUN=true` to verify behavior before going live. Never deploy more capital than you can afford to lose. This is not financial advice.
 
-The authors are not responsible for any losses incurred through use of this software.
+The authors of this fork and the original Meridian project are not responsible for any losses incurred through use of this software.

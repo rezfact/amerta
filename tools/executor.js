@@ -22,6 +22,9 @@ import { addSmartWallet, removeSmartWallet, listSmartWallets, checkSmartWalletsO
 import { getTokenInfo, getTokenHolders, getTokenNarrative } from "./token.js";
 import { config, reloadScreeningThresholds, MIN_SAFE_BINS_BELOW } from "../config.js";
 import { getRecentDecisions } from "../decision-log.js";
+import { setPostLossScreeningCooldown } from "../screening-cooldown.js";
+import { getScreeningDeployApproval, isScreeningDeployAllowed } from "../screening-allowlist.js";
+import { classifyCandidateTier } from "../strategy-tiers.js";
 import fs from "fs";
 import { execSync, spawn } from "child_process";
 import { REPO_ROOT, repoPath } from "../repo-root.js";
@@ -126,6 +129,18 @@ async function validateDeployPoolThresholds(args) {
       reason: `Pool fee/active-TVL ${feeActiveTvlRatio ?? "unknown"}% is below configured minFeeActiveTvlRatio ${minFeeActiveTvlRatio}%.`,
     };
   }
+  const maxFeeActiveTvlRatio = config.coreSatellite.enabled
+    ? numberOrNull(config.coreSatellite.maxFeeTvlRatio)
+    : null;
+  if (
+    maxFeeActiveTvlRatio != null
+    && (feeActiveTvlRatio == null || feeActiveTvlRatio > maxFeeActiveTvlRatio)
+  ) {
+    return {
+      pass: false,
+      reason: `Pool fee/active-TVL ${feeActiveTvlRatio ?? "unknown"}% exceeds Core/Satellite maximum ${maxFeeActiveTvlRatio}%.`,
+    };
+  }
 
   const volatilityTimeframe = getVolatilityTimeframe(config.screening.timeframe || "5m");
   let volatilityDetail = detail;
@@ -145,6 +160,13 @@ async function validateDeployPoolThresholds(args) {
     return {
       pass: false,
       reason: `Pool ${volatilityTimeframe} volatility ${volatility ?? "unknown"} is unusable. Refusing deploy.`,
+    };
+  }
+  const maxVolatility = numberOrNull(config.screening.maxVolatility);
+  if (maxVolatility != null && volatility > maxVolatility) {
+    return {
+      pass: false,
+      reason: `Pool ${volatilityTimeframe} volatility ${volatility} exceeds configured maximum ${maxVolatility}.`,
     };
   }
 
@@ -172,7 +194,14 @@ async function validateDeployPoolThresholds(args) {
     entry_holders: numberOrNull(detail?.base_token_holders ?? detail?.token_x?.holders),
   };
 
-  return { pass: true, entryMarketData };
+  return {
+    pass: true,
+    entryMarketData,
+    freshTierMetrics: {
+      fee_active_tvl_ratio: feeActiveTvlRatio,
+      volatility,
+    },
+  };
 }
 
 // Registered by index.js so update_config can restart cron jobs when intervals change
@@ -371,6 +400,22 @@ const toolMap = {
       maxTokenAgeHours: ["screening", "maxTokenAgeHours"],
       minFeePerTvl24h: ["management", "minFeePerTvl24h"],
       loneCandidateMinDegen: ["screening", "loneCandidateMinDegen"],
+      max1hPriceChangePct: ["screening", "max1hPriceChangePct"],
+      maxVolatility: ["screening", "maxVolatility"],
+      minVolumeChangePct: ["screening", "minVolumeChangePct"],
+      requireDexTwitter: ["screening", "requireDexTwitter"],
+      loneCandidateMinOrganic: ["screening", "loneCandidateMinOrganic"],
+      loneCandidateMinHolders: ["screening", "loneCandidateMinHolders"],
+      // Core / Reduced Satellite allocation
+      coreSatelliteEnabled: ["coreSatellite", "enabled"],
+      coreMinFeeTvlRatio: ["coreSatellite", "coreMinFeeTvlRatio"],
+      maxFeeTvlRatio: ["coreSatellite", "maxFeeTvlRatio"],
+      coreMaxVolatility: ["coreSatellite", "coreMaxVolatility"],
+      coreMinOrganic: ["coreSatellite", "coreMinOrganic"],
+      satelliteAmountSol: ["coreSatellite", "satelliteAmountSol"],
+      satelliteMinFeeTvlRatio: ["coreSatellite", "satelliteMinFeeTvlRatio"],
+      satelliteMaxVolatility: ["coreSatellite", "satelliteMaxVolatility"],
+      satelliteMinOrganic: ["coreSatellite", "satelliteMinOrganic"],
       // management
       minClaimAmount: ["management", "minClaimAmount"],
       autoSwapAfterClaim: ["management", "autoSwapAfterClaim"],
@@ -393,6 +438,14 @@ const toolMap = {
       trailingTriggerPct: ["management", "trailingTriggerPct"],
       trailingDropPct: ["management", "trailingDropPct"],
       pnlSanityMaxDiffPct: ["management", "pnlSanityMaxDiffPct"],
+      postLossScreeningCooldownMin: ["management", "postLossScreeningCooldownMin"],
+      postLossScreeningCooldownPct: ["management", "postLossScreeningCooldownPct"],
+      dynamicReentryEnabled: ["management", "dynamicReentryEnabled"],
+      dynamicReentryMinMinutes: ["management", "dynamicReentryMinMinutes"],
+      dynamicReentryTier1MaxMinutes: ["management", "dynamicReentryTier1MaxMinutes"],
+      dynamicReentryTier1MinPriceChangePct: ["management", "dynamicReentryTier1MinPriceChangePct"],
+      dynamicReentryTier2MaxMinutes: ["management", "dynamicReentryTier2MaxMinutes"],
+      dynamicReentryTier2MinPriceChangePct: ["management", "dynamicReentryTier2MinPriceChangePct"],
       // pnl poller
       pnlConfirmTicks: ["pnl", "confirmTicks"],
       // opportunity poller (interval/enabled changes apply on next restart)
@@ -400,6 +453,7 @@ const toolMap = {
       opportunityPollIntervalSec: ["opportunity", "pollIntervalSec"],
       opportunityPollLimit: ["opportunity", "limit"],
       opportunityMinScore: ["opportunity", "minScore"],
+      opportunityDedupCooldownMin: ["opportunity", "dedupCooldownMin"],
       opportunitySmartWalletBonus: ["opportunity", "smartWalletScoreBonus"],
       degenTargetVolRatio: ["opportunity", "targetVolRatio"],
       degenTargetLpCount: ["opportunity", "targetLpCount"],
@@ -425,12 +479,17 @@ const toolMap = {
       temperature: ["llm", "temperature"],
       maxTokens: ["llm", "maxTokens"],
       maxSteps: ["llm", "maxSteps"],
+      usePromptCache: ["llm", "usePromptCache"],
+      llmScreeningOnly: ["llm", "llmScreeningOnly"],
       // strategy
       strategy: ["strategy", "strategy"],
       binsBelow: ["strategy", "maxBinsBelow", ["maxBinsBelow"]],
       minBinsBelow: ["strategy", "minBinsBelow"],
       maxBinsBelow: ["strategy", "maxBinsBelow"],
       defaultBinsBelow: ["strategy", "defaultBinsBelow"],
+      deployDownsidePct: ["strategy", "deployDownsidePct"],
+      deployUpsidePct: ["strategy", "deployUpsidePct"],
+      strategyProfile: ["strategyProfile", "name"],
       // hivemind
       hiveMindUrl: ["hiveMind", "url"],
       hiveMindApiKey: ["hiveMind", "apiKey"],
@@ -678,9 +737,14 @@ export async function executeTool(name, args) {
       if (name === "swap_token" && result.tx) {
         notifySwap({ inputSymbol: args.input_mint?.slice(0, 8), outputSymbol: args.output_mint === "So11111111111111111111111111111111111111112" || args.output_mint === "SOL" ? "SOL" : args.output_mint?.slice(0, 8), amountIn: result.amount_in, amountOut: result.amount_out, tx: result.tx }).catch(() => {});
       } else if (name === "deploy_position") {
-        notifyDeploy({ pair: result.pool_name || args.pool_name || args.pool_address?.slice(0, 8), amountSol: args.amount_y ?? args.amount_sol ?? 0, position: result.position, tx: result.txs?.[0] ?? result.tx, priceRange: result.price_range, rangeCoverage: result.range_coverage, binStep: result.bin_step, baseFee: result.base_fee }).catch(() => {});
+        notifyDeploy({ pair: result.pool_name || args.pool_name || args.pool_address?.slice(0, 8), amountSol: args.amount_y ?? args.amount_sol ?? 0, position: result.position, tx: result.txs?.[0] ?? result.tx, priceRange: result.price_range, rangeCoverage: result.range_coverage, binStep: result.bin_step, baseFee: result.base_fee, entryTier: result.entry_tier ?? args.entry_tier }).catch(() => {});
       } else if (name === "close_position") {
         notifyClose({ pair: result.pool_name || args.position_address?.slice(0, 8), pnlUsd: result.pnl_usd ?? 0, pnlPct: result.pnl_pct ?? 0 }).catch(() => {});
+        setPostLossScreeningCooldown(
+          result.pnl_pct,
+          args.reason ?? result.close_reason,
+          config.management,
+        );
         // Note low-yield closes in pool memory so screener avoids redeploying
         if (args.reason && args.reason.toLowerCase().includes("yield")) {
           const poolAddr = result.pool || args.pool_address;
@@ -727,9 +791,43 @@ export async function executeTool(name, args) {
 async function runSafetyChecks(name, args) {
   switch (name) {
     case "deploy_position": {
+      if (!isScreeningDeployAllowed(args.pool_address)) {
+        return {
+          pass: false,
+          reason: "Pool is not in this screening cycle's approved candidate list — refusing deploy.",
+        };
+      }
+      const screeningApproval = getScreeningDeployApproval(args.pool_address);
       const poolThresholds = await validateDeployPoolThresholds(args);
       if (!poolThresholds.pass) return poolThresholds;
       if (poolThresholds.entryMarketData) Object.assign(args, poolThresholds.entryMarketData);
+      if (screeningApproval?.tier) {
+        const freshAllocation = classifyCandidateTier(
+          {
+            ...poolThresholds.freshTierMetrics,
+            organic_score: screeningApproval.organicScore,
+          },
+          screeningApproval.amountSol,
+          config.coreSatellite,
+        );
+        if (
+          !freshAllocation.eligible
+          || freshAllocation.tier !== screeningApproval.tier
+        ) {
+          return {
+            pass: false,
+            reason: `Pool allocation changed before deploy; approved ${screeningApproval.tier}, fresh result ${freshAllocation.eligible ? freshAllocation.tier : freshAllocation.reason}.`,
+          };
+        }
+        args.amount_y = screeningApproval.amountSol;
+        delete args.amount_sol;
+        args.amount_x = 0;
+        args.entry_tier = screeningApproval.tier;
+        args.organic_score = screeningApproval.organicScore;
+        args.fee_tvl_ratio =
+          poolThresholds.freshTierMetrics?.fee_active_tvl_ratio;
+        args.volatility = poolThresholds.freshTierMetrics?.volatility;
+      }
 
       // Reject pools with bin_step out of configured range
       const minStep = config.screening.minBinStep;
@@ -789,9 +887,11 @@ async function runSafetyChecks(name, args) {
           reason: `bins_below ${args.bins_below ?? "missing"} is below minimum ${minBinsBelow}. Refusing 1-bin/tiny-range deploy.`,
         };
       }
+      const cfgUpPct = Number(config.strategy.deployUpsidePct ?? 0);
       if (
         isSingleSidedSol &&
         args.upside_pct == null &&
+        cfgUpPct <= 0 &&
         (!Number.isFinite(requestedBinsAbove) || !Number.isInteger(requestedBinsAbove) || requestedBinsAbove !== 0)
       ) {
         return {
@@ -840,7 +940,15 @@ async function runSafetyChecks(name, args) {
         };
       }
 
-      const minDeploy = Math.max(0.1, config.management.deployAmountSol);
+      const minDeploy = screeningApproval?.tier
+        ? Math.max(
+            0.1,
+            Math.min(
+              config.management.deployAmountSol,
+              config.coreSatellite.satelliteAmountSol,
+            ),
+          )
+        : Math.max(0.1, config.management.deployAmountSol);
       if (amountY < minDeploy) {
         return {
           pass: false,

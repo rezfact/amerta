@@ -1,6 +1,6 @@
 import OpenAI from "openai";
 import { jsonrepair } from "jsonrepair";
-import { buildSystemPrompt } from "./prompt.js";
+import { buildSystemPrompt, buildScreeningStaticSystemPrompt } from "./prompt.js";
 import { executeTool } from "./tools/executor.js";
 import { tools } from "./tools/definitions.js";
 
@@ -90,9 +90,17 @@ import { config } from "./config.js";
 import { getStateSummary } from "./state.js";
 import { getLessonsForPrompt, getPerformanceSummary } from "./lessons.js";
 import { getDecisionSummary } from "./decision-log.js";
+import {
+  getLlmRequestExtras,
+  isLlmRoleEnabled,
+  logPromptCacheUsage,
+  normalizeModelForProvider,
+  SCREENING_ONLY_HELP,
+} from "./llm-provider.js";
 
-// Supports OpenRouter (default) or any OpenAI-compatible local server (e.g. LM Studio)
-// To use LM Studio: set LLM_BASE_URL=http://localhost:1234/v1 and LLM_API_KEY=lm-studio in .env
+// Supports OpenRouter (default), DeepSeek direct, or any OpenAI-compatible server
+// DeepSeek: LLM_BASE_URL=https://api.deepseek.com  LLM_API_KEY=...  LLM_MODEL=deepseek-v4-flash
+// LM Studio: LLM_BASE_URL=http://localhost:1234/v1  LLM_API_KEY=lm-studio
 const client = new OpenAI({
   baseURL: process.env.LLM_BASE_URL || "https://openrouter.ai/api/v1",
   apiKey: process.env.LLM_API_KEY || process.env.OPENROUTER_API_KEY,
@@ -147,6 +155,52 @@ function isThinkingModeToolChoiceError(error) {
   return /thinking mode does not support/i.test(message) && /tool_choice/i.test(message);
 }
 
+async function createChatCompletion({
+  usedModel,
+  messages,
+  agentType,
+  goal,
+  toolChoice,
+  omitToolChoice,
+  maxOutputTokens,
+}) {
+  const params = {
+    model: usedModel,
+    messages,
+    tools: getToolsForRole(agentType, goal),
+    temperature: config.llm.temperature,
+    max_tokens: maxOutputTokens ?? config.llm.maxTokens,
+    ...getLlmRequestExtras(agentType, usedModel),
+  };
+  if (!omitToolChoice) params.tool_choice = toolChoice;
+  return client.chat.completions.create(params);
+}
+
+/** Prime DeepSeek disk cache with the static screening system prompt. */
+export async function warmScreeningLlmCache() {
+  if (!isLlmRoleEnabled("SCREENER")) return;
+  if (!config.llm?.usePromptCache) return;
+  const model = normalizeModelForProvider(config.llm.screeningModel || DEFAULT_MODEL);
+  try {
+    const response = await createChatCompletion({
+      usedModel: model,
+      messages: [
+        { role: "system", content: buildScreeningStaticSystemPrompt() },
+        { role: "user", content: "warmup" },
+      ],
+      agentType: "SCREENER",
+      goal: "warmup",
+      toolChoice: "auto",
+      omitToolChoice: true,
+      maxOutputTokens: 16,
+    });
+    logPromptCacheUsage(response?.usage, "SCREENER", 0);
+    log("startup", "Screening LLM cache warm-up sent");
+  } catch (error) {
+    log("startup_warn", `Screening cache warm-up skipped: ${error.message}`);
+  }
+}
+
 /**
  * Core ReAct agent loop.
  *
@@ -156,21 +210,24 @@ function isThinkingModeToolChoiceError(error) {
  */
 export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHistory = [], agentType = "GENERAL", model = null, maxOutputTokens = null, options = {}) {
   const { interactive = false, onToolStart = null, onToolFinish = null } = options;
-  // Build dynamic system prompt with current portfolio state
-  const [portfolio, positions] = await Promise.all([getWalletBalances(), getMyPositions()]);
-  const stateSummary = getStateSummary();
-  const lessons = getLessonsForPrompt({ agentType });
-  const perfSummary = getPerformanceSummary();
-  const decisionSummary = getDecisionSummary();
-  let weightsSummary = null;
-  if (agentType === "SCREENER") {
-    try {
-      const { getWeightsSummary } = await import("./signal-weights.js");
-      const { config } = await import("./config.js");
-      if (config.darwin?.enabled) weightsSummary = getWeightsSummary();
-    } catch { /* signal-weights not critical */ }
+
+  if (!isLlmRoleEnabled(agentType)) {
+    log("agent", `LLM blocked for role ${agentType} (llmScreeningOnly)`);
+    return { content: SCREENING_ONLY_HELP, userMessage: goal };
   }
-  const systemPrompt = buildSystemPrompt(agentType, portfolio, positions, stateSummary, lessons, perfSummary, weightsSummary, decisionSummary);
+
+  // SCREENER: static system prompt (lessons/weights live in user goal for DeepSeek cache hits)
+  let systemPrompt;
+  if (agentType === "SCREENER") {
+    systemPrompt = buildScreeningStaticSystemPrompt();
+  } else {
+    const [portfolio, positions] = await Promise.all([getWalletBalances(), getMyPositions()]);
+    const stateSummary = getStateSummary();
+    const lessons = getLessonsForPrompt({ agentType });
+    const perfSummary = getPerformanceSummary();
+    const decisionSummary = getDecisionSummary();
+    systemPrompt = buildSystemPrompt(agentType, portfolio, positions, stateSummary, lessons, perfSummary, null, decisionSummary);
+  }
 
   let providerMode = "system";
   let messages = buildMessages(systemPrompt, sessionHistory, goal, providerMode);
@@ -192,7 +249,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
     log("agent", `Step ${step + 1}/${maxSteps}`);
 
     try {
-      const activeModel = model || DEFAULT_MODEL;
+      const activeModel = normalizeModelForProvider(model || DEFAULT_MODEL);
 
       // Retry up to 3 times on transient provider errors (502, 503, 529)
       const FALLBACK_MODEL = "stepfun/step-3.5-flash:free";
@@ -204,15 +261,15 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
 
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
-          const reqParams = {
-            model: usedModel,
+          response = await createChatCompletion({
+            usedModel,
             messages,
-            tools: getToolsForRole(agentType, goal),
-            temperature: config.llm.temperature,
-            max_tokens: maxOutputTokens ?? config.llm.maxTokens,
-          };
-          if (!omitToolChoice) reqParams.tool_choice = toolChoice;
-          response = await client.chat.completions.create(reqParams);
+            agentType,
+            goal,
+            toolChoice,
+            omitToolChoice,
+            maxOutputTokens,
+          });
         } catch (error) {
           if (providerMode === "system" && isSystemRoleError(error)) {
             providerMode = "user_embedded";
@@ -255,6 +312,7 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
         log("error", `Bad API response: ${JSON.stringify(response).slice(0, 200)}`);
         throw new Error(`API returned no choices: ${response.error?.message || JSON.stringify(response)}`);
       }
+      logPromptCacheUsage(response.usage, agentType, step);
       const msg = response.choices[0].message;
       const invalidToolArgErrors = new Map();
       // Keep tool-call history API-valid, but never execute unrecoverable args.

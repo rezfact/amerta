@@ -1,6 +1,7 @@
 import fs from "fs";
 import { REPO_ROOT, repoPath } from "./repo-root.js";
 import { getScreeningDefaultsForTimeframe, normalizeTimeframe, scaleScreeningToTimeframe, TIMEFRAME_SCREENING_SCALES } from "./screening-scales.js";
+import { resolveStrategyConfig, getActiveProfileName } from "./strategy-profiles.js";
 
 export { REPO_ROOT, repoPath, getScreeningDefaultsForTimeframe, normalizeTimeframe, scaleScreeningToTimeframe, TIMEFRAME_SCREENING_SCALES };
 
@@ -10,9 +11,10 @@ const DEFAULT_AGENT_MERIDIAN_API_URL = "https://api.agentmeridian.xyz/api";
 const DEFAULT_AGENT_MERIDIAN_PUBLIC_KEY = "bWVyaWRpYW4taXMtdGhlLWJlc3QtYWdlbnRz";
 const DEFAULT_HIVEMIND_API_KEY = DEFAULT_AGENT_MERIDIAN_PUBLIC_KEY;
 
-const u = fs.existsSync(USER_CONFIG_PATH)
+const rawUserConfig = fs.existsSync(USER_CONFIG_PATH)
   ? JSON.parse(fs.readFileSync(USER_CONFIG_PATH, "utf8"))
   : {};
+const u = resolveStrategyConfig(rawUserConfig);
 export const MIN_SAFE_BINS_BELOW = 35;
 
 function numericConfig(value) {
@@ -98,6 +100,25 @@ export const config = {
     blockedLaunchpads:  u.blockedLaunchpads  ?? [],  // e.g. ["letsbonk.fun", "pump.fun"]
     minTokenAgeHours:   u.minTokenAgeHours   ?? null, // null = no minimum
     maxTokenAgeHours:   u.maxTokenAgeHours   ?? null, // null = no maximum
+    max1hPriceChangePct: u.max1hPriceChangePct ?? null, // null = no cap; skip deploy if 1h pump exceeds this
+    maxVolatility:       u.maxVolatility       ?? null, // null = no cap
+    minVolumeChangePct:  u.minVolumeChangePct  ?? null, // null = off; reject when volume_change_pct <= this
+    requireDexTwitter:   u.requireDexTwitter   ?? false,
+    loneCandidateMinOrganic: u.loneCandidateMinOrganic ?? 75,
+    loneCandidateMinHolders: u.loneCandidateMinHolders ?? 2000,
+  },
+
+  // ─── Core / Reduced Satellite Allocation ─────
+  coreSatellite: {
+    enabled: u.coreSatelliteEnabled ?? false,
+    coreMinFeeTvlRatio: u.coreMinFeeTvlRatio ?? 0.20,
+    maxFeeTvlRatio: u.maxFeeTvlRatio ?? 0.75,
+    coreMaxVolatility: u.coreMaxVolatility ?? 2.5,
+    coreMinOrganic: u.coreMinOrganic ?? 70,
+    satelliteAmountSol: u.satelliteAmountSol ?? 0.28,
+    satelliteMinFeeTvlRatio: u.satelliteMinFeeTvlRatio ?? 0.35,
+    satelliteMaxVolatility: u.satelliteMaxVolatility ?? 4,
+    satelliteMinOrganic: u.satelliteMinOrganic ?? 60,
   },
 
   // ─── Position Management ────────────────
@@ -120,6 +141,14 @@ export const config = {
     takeProfitPct:         u.takeProfitPct         ?? u.takeProfitFeePct ?? 5,
     minFeePerTvl24h:       u.minFeePerTvl24h       ?? 7,
     minAgeBeforeYieldCheck: u.minAgeBeforeYieldCheck ?? 60, // minutes before low yield can trigger close
+    postLossScreeningCooldownMin: u.postLossScreeningCooldownMin ?? 0, // minutes to pause screening after stop-loss; 0 = off
+    postLossScreeningCooldownPct: u.postLossScreeningCooldownPct ?? -15, // trigger cooldown when close PnL <= this
+    dynamicReentryEnabled: u.dynamicReentryEnabled ?? true,
+    dynamicReentryMinMinutes: u.dynamicReentryMinMinutes ?? 60,
+    dynamicReentryTier1MaxMinutes: u.dynamicReentryTier1MaxMinutes ?? 360,
+    dynamicReentryTier1MinPriceChangePct: u.dynamicReentryTier1MinPriceChangePct ?? 30,
+    dynamicReentryTier2MaxMinutes: u.dynamicReentryTier2MaxMinutes ?? 720,
+    dynamicReentryTier2MinPriceChangePct: u.dynamicReentryTier2MinPriceChangePct ?? 15,
     minSolToOpen:          u.minSolToOpen          ?? 0.55,
     deployAmountSol:       u.deployAmountSol       ?? 0.5,
     gasReserve:            u.gasReserve            ?? 0.2,
@@ -133,12 +162,22 @@ export const config = {
     solMode:               u.solMode               ?? false,
   },
 
+  // ─── Strategy profile ───────────────────
+  strategyProfile: {
+    name: getActiveProfileName(rawUserConfig),
+    preset: u.preset ?? "custom",
+    autoRevert: u.strategyProfileAutoRevert ?? false,
+  },
+
   // ─── Strategy Mapping ───────────────────
   strategy: {
     strategy:     u.strategy     ?? "bid_ask",
     minBinsBelow: strategyMinBinsBelow,
     maxBinsBelow: strategyMaxBinsBelow,
     defaultBinsBelow: strategyDefaultBinsBelow,
+    /** When set (>0), deploy uses downside_pct/upside_pct instead of bins_below-only range. */
+    deployDownsidePct: u.deployDownsidePct ?? null,
+    deployUpsidePct: u.deployUpsidePct ?? null,
   },
 
   // ─── Scheduling ─────────────────────────
@@ -156,6 +195,13 @@ export const config = {
     managementModel: u.managementModel ?? process.env.LLM_MODEL ?? "openrouter/healer-alpha",
     screeningModel:  u.screeningModel  ?? process.env.LLM_MODEL ?? "openrouter/hunter-alpha",
     generalModel:    u.generalModel    ?? process.env.LLM_MODEL ?? "openrouter/healer-alpha",
+    /** Log DeepSeek / OpenAI prompt-cache hit rates when the provider returns usage fields. */
+    usePromptCache: u.usePromptCache ?? true,
+    /**
+     * When true, only SCREENER cron cycles use the LLM.
+     * Management CLOSE/CLAIM stay deterministic; Telegram free-form chat is disabled.
+     */
+    llmScreeningOnly: u.llmScreeningOnly ?? false,
   },
 
   // ─── Darwinian Signal Weighting ───────
@@ -214,6 +260,8 @@ export const config = {
     // Pre-gate: only trigger the full deploy decision when the best candidate's
     // Degen Score (0..100) clears this bar — avoids running screening every 45s.
     minScore: Number(u.opportunityMinScore ?? 40),
+    /** Same pool/mint cannot re-trigger opportunity screening within this many minutes. */
+    dedupCooldownMin: Number(u.opportunityDedupCooldownMin ?? 30),
     // A smart wallet (from the agentmeridian server) sitting on the pool LOWERS the
     // effective minScore by this much — a strong signal nudges a borderline pool through.
     smartWalletScoreBonus: Number(u.opportunitySmartWalletBonus ?? 20),
@@ -295,7 +343,8 @@ export function computeDeployAmount(walletSol) {
 export function reloadScreeningThresholds() {
   try {
     if (!fs.existsSync(USER_CONFIG_PATH)) return;
-    const fresh = JSON.parse(fs.readFileSync(USER_CONFIG_PATH, "utf8"));
+    const rawFresh = JSON.parse(fs.readFileSync(USER_CONFIG_PATH, "utf8"));
+    const fresh = resolveStrategyConfig(rawFresh);
     const s = config.screening;
     if (fresh.minFeeActiveTvlRatio != null) s.minFeeActiveTvlRatio = fresh.minFeeActiveTvlRatio;
     if (fresh.minTokenFeesSol  != null) s.minTokenFeesSol  = fresh.minTokenFeesSol;
@@ -322,6 +371,22 @@ export function reloadScreeningThresholds() {
     if (fresh.maxBotHoldersPct  != null) s.maxBotHoldersPct = fresh.maxBotHoldersPct;
     if (fresh.allowedLaunchpads !== undefined) s.allowedLaunchpads = fresh.allowedLaunchpads;
     if (fresh.blockedLaunchpads !== undefined) s.blockedLaunchpads = fresh.blockedLaunchpads;
+    if (fresh.max1hPriceChangePct !== undefined) s.max1hPriceChangePct = fresh.max1hPriceChangePct;
+    if (fresh.maxVolatility !== undefined) s.maxVolatility = fresh.maxVolatility;
+    if (fresh.minVolumeChangePct !== undefined) s.minVolumeChangePct = fresh.minVolumeChangePct;
+    if (fresh.requireDexTwitter !== undefined) s.requireDexTwitter = fresh.requireDexTwitter;
+    if (fresh.loneCandidateMinOrganic != null) s.loneCandidateMinOrganic = fresh.loneCandidateMinOrganic;
+    if (fresh.loneCandidateMinHolders != null) s.loneCandidateMinHolders = fresh.loneCandidateMinHolders;
+    const tiers = config.coreSatellite;
+    if (fresh.coreSatelliteEnabled !== undefined) tiers.enabled = fresh.coreSatelliteEnabled;
+    if (fresh.coreMinFeeTvlRatio != null) tiers.coreMinFeeTvlRatio = Number(fresh.coreMinFeeTvlRatio);
+    if (fresh.maxFeeTvlRatio != null) tiers.maxFeeTvlRatio = Number(fresh.maxFeeTvlRatio);
+    if (fresh.coreMaxVolatility != null) tiers.coreMaxVolatility = Number(fresh.coreMaxVolatility);
+    if (fresh.coreMinOrganic != null) tiers.coreMinOrganic = Number(fresh.coreMinOrganic);
+    if (fresh.satelliteAmountSol != null) tiers.satelliteAmountSol = Number(fresh.satelliteAmountSol);
+    if (fresh.satelliteMinFeeTvlRatio != null) tiers.satelliteMinFeeTvlRatio = Number(fresh.satelliteMinFeeTvlRatio);
+    if (fresh.satelliteMaxVolatility != null) tiers.satelliteMaxVolatility = Number(fresh.satelliteMaxVolatility);
+    if (fresh.satelliteMinOrganic != null) tiers.satelliteMinOrganic = Number(fresh.satelliteMinOrganic);
     const minBinsBelow = numericConfig(fresh.minBinsBelow) ?? config.strategy.minBinsBelow;
     const maxBinsBelow = numericConfig(fresh.maxBinsBelow) ?? numericConfig(fresh.binsBelow) ?? config.strategy.maxBinsBelow;
     const defaultBinsBelow = numericConfig(fresh.defaultBinsBelow) ?? numericConfig(fresh.binsBelow) ?? config.strategy.defaultBinsBelow ?? maxBinsBelow;
@@ -331,5 +396,24 @@ export function reloadScreeningThresholds() {
       config.strategy.minBinsBelow,
       Math.min(config.strategy.maxBinsBelow, Math.round(defaultBinsBelow)),
     );
+    config.strategy.strategy = fresh.strategy ?? config.strategy.strategy;
+    // Keep profile-resolved % range (do not wipe to null when keys only live on the profile)
+    config.strategy.deployDownsidePct = fresh.deployDownsidePct ?? null;
+    config.strategy.deployUpsidePct = fresh.deployUpsidePct ?? null;
+    config.strategyProfile.name = getActiveProfileName(rawFresh);
+    config.strategyProfile.preset = fresh.preset ?? config.strategyProfile.preset;
+    if (fresh.opportunityDedupCooldownMin != null) {
+      config.opportunity.dedupCooldownMin = Number(fresh.opportunityDedupCooldownMin);
+    }
+    if (fresh.opportunityMinScore != null) config.opportunity.minScore = Number(fresh.opportunityMinScore);
+    if (fresh.postLossScreeningCooldownMin !== undefined) {
+      config.management.postLossScreeningCooldownMin = fresh.postLossScreeningCooldownMin;
+    }
+    if (fresh.postLossScreeningCooldownPct !== undefined) {
+      config.management.postLossScreeningCooldownPct = fresh.postLossScreeningCooldownPct;
+    }
+    if (fresh.dynamicReentryEnabled !== undefined) {
+      config.management.dynamicReentryEnabled = fresh.dynamicReentryEnabled;
+    }
   } catch { /* ignore */ }
 }

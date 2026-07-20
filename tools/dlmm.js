@@ -24,8 +24,10 @@ import {
   syncOpenPositions,
 } from "../state.js";
 import { recordPerformance } from "../lessons.js";
-import { isBaseMintOnCooldown, isPoolOnCooldown } from "../pool-memory.js";
-import { normalizeMint } from "./wallet.js";
+import { isBaseMintOnCooldown, getPoolRedeployDecision } from "../pool-memory.js";
+import { parsePriceChangePct } from "../pool-reentry.js";
+import { getTokenInfo } from "./token.js";
+import { normalizeMint, getWalletBalances } from "./wallet.js";
 import { appendDecision } from "../decision-log.js";
 import { agentMeridianJson, getAgentIdForRequests, getAgentMeridianHeaders } from "./agent-meridian.js";
 import { getAndClearStagedSignals } from "../signal-tracker.js";
@@ -466,6 +468,7 @@ export async function deployPosition({
   volatility,
   fee_tvl_ratio,
   organic_score,
+  entry_tier,
   initial_value_usd,
   // entry market conditions (injected by executor safety checks)
   entry_mcap,
@@ -484,21 +487,38 @@ export async function deployPosition({
     throw new Error(`Invalid volatility ${volatility} — refusing deploy because the volatility feed is unusable.`);
   }
 
-  if (isPoolOnCooldown(pool_address)) {
-    log("deploy", `Pool ${pool_address.slice(0, 8)} is on cooldown — skipping`);
-    return { success: false, error: "Pool on cooldown — was recently closed with a cooldown reason. Try a different pool." };
-  }
-
   const { StrategyType, getBinIdFromPrice, getPriceOfBinByBinId } = await getDLMM();
   const pool = await getPool(pool_address);
   const baseMint = pool.lbPair.tokenXMint.toString();
-  if (isBaseMintOnCooldown(baseMint)) {
-    log("deploy", `Base mint ${baseMint.slice(0, 8)} is on cooldown — skipping deploy for pool ${pool_address.slice(0, 8)}`);
-    return { success: false, error: "Token on cooldown — recently closed out-of-range too many times. Try a different token." };
+
+  let priceChange1h = null;
+  try {
+    const tokenInfo = await getTokenInfo({ query: baseMint });
+    priceChange1h = parsePriceChangePct(tokenInfo?.results?.[0]?.stats_1h?.price_change);
+  } catch {
+    // non-blocking — reentry falls back to time-only rules
   }
+
+  const poolReentry = getPoolRedeployDecision(pool_address, priceChange1h);
+  if (!poolReentry.allowed) {
+    log("deploy", `Pool ${pool_address.slice(0, 8)} reentry/cooldown — ${poolReentry.reason}`);
+    return { success: false, error: `Pool reentry blocked — ${poolReentry.reason}` };
+  }
+  if (isBaseMintOnCooldown(baseMint, priceChange1h)) {
+    log("deploy", `Base mint ${baseMint.slice(0, 8)} is on cooldown — skipping deploy for pool ${pool_address.slice(0, 8)}`);
+    return { success: false, error: "Token on cooldown — recently closed; momentum reentry rules not met." };
+  }
+
   const activeBin = await pool.getActiveBin();
   const actualBinStep = pool.lbPair.binStep;
   const activePrice = Number(getPriceOfBinByBinId(activeBin.binId, actualBinStep).toString());
+
+  const cfgDownPct = Number(config.strategy.deployDownsidePct ?? 0);
+  const cfgUpPct = Number(config.strategy.deployUpsidePct ?? 0);
+  if (downside_pct == null && upside_pct == null && (cfgDownPct > 0 || cfgUpPct > 0)) {
+    downside_pct = cfgDownPct;
+    upside_pct = cfgUpPct;
+  }
 
   if (downside_pct != null || upside_pct != null) {
     const downsidePct = Math.max(0, Number(downside_pct ?? 0));
@@ -549,12 +569,18 @@ export async function deployPosition({
     throw new Error("Invalid deploy amount: provide a positive amount_y/amount_sol.");
   }
   const isSingleSidedSol = finalAmountX <= 0 && finalAmountY > 0;
-  if (isSingleSidedSol && (Number(bins_above ?? 0) > 0 || Number(upside_pct ?? 0) > 0)) {
+  const usingPctRange = downside_pct != null || upside_pct != null;
+  if (isSingleSidedSol && Number(bins_above ?? 0) > 0 && !usingPctRange) {
     throw new Error(
-      "Single-side SOL deploy cannot use bins_above or upside_pct. Use amount_y with bins_below only; the upper bin is the SDK active bin.",
+      "Single-side SOL deploy cannot use bins_above without downside_pct/upside_pct. Use amount_y with bins_below only, or set deployDownsidePct/deployUpsidePct in config.",
     );
   }
-  if (isSingleSidedSol) {
+  if (isSingleSidedSol && Number(upside_pct ?? 0) > 0 && Number(downside_pct ?? 0) <= 0) {
+    throw new Error(
+      "Single-side SOL deploy cannot use upside_pct without downside_pct. Set both via config deployDownsidePct/deployUpsidePct or pass them together.",
+    );
+  }
+  if (isSingleSidedSol && activeBinsAbove <= 0) {
     activeBinsAbove = 0;
   }
   activeBinsBelow = Number(activeBinsBelow);
@@ -596,12 +622,14 @@ export async function deployPosition({
 
   const isWideRange = totalBins > 69;
   const minBinId = activeBin.binId - activeBinsBelow;
-  const maxBinId = isSingleSidedSol ? activeBin.binId : activeBin.binId + activeBinsAbove;
+  const maxBinId = isSingleSidedSol && activeBinsAbove <= 0
+    ? activeBin.binId
+    : activeBin.binId + activeBinsAbove;
 
   if (minBinId > maxBinId) {
     throw new Error(`Invalid bin range: ${minBinId} -> ${maxBinId}`);
   }
-  if (isSingleSidedSol && maxBinId !== activeBin.binId) {
+  if (isSingleSidedSol && activeBinsAbove <= 0 && maxBinId !== activeBin.binId) {
     throw new Error(
       `Single-side SOL deploy must end at the SDK active bin. Expected ${activeBin.binId}, got ${maxBinId}.`,
     );
@@ -615,9 +643,22 @@ export async function deployPosition({
   const upsideCoveragePct = activePrice > 0 ? ((maxPrice - activePrice) / activePrice) * 100 : null;
   const totalWidthPct = minPrice > 0 ? ((maxPrice - minPrice) / minPrice) * 100 : null;
 
-  // Read base fee directly from pool — baseFactor * binStep / 10^6 gives fee in %
-  const baseFactor = pool.lbPair.parameters?.baseFactor ?? 0;
-  const actualBaseFee = base_fee ?? (baseFactor > 0 ? parseFloat((baseFactor * actualBinStep / 1e6 * 100).toFixed(4)) : null);
+  // Meteora stores fee rate in 1e9 precision:
+  // baseFactor * binStep * 10 * 10^power / 1e9 * 100 = percent.
+  const baseFactor = Number(pool.lbPair.parameters?.baseFactor ?? 0);
+  const baseFeePowerFactor = Number(
+    pool.lbPair.parameters?.baseFeePowerFactor ?? 0,
+  );
+  const actualBaseFee = base_fee ?? (baseFactor > 0
+    ? parseFloat(
+        (
+          baseFactor
+          * actualBinStep
+          * (10 ** baseFeePowerFactor)
+          / 1e6
+        ).toFixed(4),
+      )
+    : null);
 
   const totalYLamports = new BN(Math.floor(finalAmountY * 1e9));
   // Token X amount uses mint decimals when available, falling back to 9.
@@ -689,10 +730,8 @@ export async function deployPosition({
       ) || refreshed?.positions?.find((position) => position.pool === pool_address);
 
       const positionAddress = matching?.position || null;
+      const signalSnapshot = getAndClearStagedSignals(pool_address, baseMint);
       if (positionAddress) {
-        const signalSnapshot = config.darwin?.enabled
-          ? getAndClearStagedSignals(pool_address, baseMint)
-          : null;
         trackPosition({
           position: positionAddress,
           pool: pool_address,
@@ -703,6 +742,7 @@ export async function deployPosition({
           volatility: normalizedVolatility,
           fee_tvl_ratio,
           organic_score,
+          entry_tier: entry_tier ?? signalSnapshot?.entry_tier ?? null,
           amount_sol: finalAmountY,
           amount_x: finalAmountX,
           active_bin: activeBin.binId,
@@ -729,6 +769,7 @@ export async function deployPosition({
         ].filter(Boolean),
         metrics: {
           amount_sol: finalAmountY,
+          entry_tier: entry_tier ?? signalSnapshot?.entry_tier ?? null,
           strategy: activeStrategy,
           active_bin: activeBin.binId,
           min_bin: minBinId,
@@ -759,6 +800,7 @@ export async function deployPosition({
         wide_range: isWideRange,
         amount_x: finalAmountX,
         amount_y: finalAmountY,
+        entry_tier: entry_tier ?? signalSnapshot?.entry_tier ?? null,
         txs: normalizeExecutionSignatures(submit),
       };
     } catch (error) {
@@ -832,9 +874,7 @@ export async function deployPosition({
     log("deploy", `SUCCESS — ${txHashes.length} tx(s): ${txHashes[0]}`);
 
     _positionsCacheAt = 0;
-    const signalSnapshot = config.darwin?.enabled
-      ? getAndClearStagedSignals(pool_address, baseMint)
-      : null;
+    const signalSnapshot = getAndClearStagedSignals(pool_address, baseMint);
     trackPosition({
       position: newPosition.publicKey.toString(),
       pool: pool_address,
@@ -845,6 +885,7 @@ export async function deployPosition({
       volatility: normalizedVolatility,
       fee_tvl_ratio,
       organic_score,
+      entry_tier: entry_tier ?? signalSnapshot?.entry_tier ?? null,
       amount_sol: finalAmountY,
       amount_x: finalAmountX,
       active_bin: activeBin.binId,
@@ -870,6 +911,7 @@ export async function deployPosition({
       ].filter(Boolean),
       metrics: {
         amount_sol: finalAmountY,
+        entry_tier: entry_tier ?? signalSnapshot?.entry_tier ?? null,
         strategy: activeStrategy,
         active_bin: activeBin.binId,
         min_bin: minBinId,
@@ -898,6 +940,7 @@ export async function deployPosition({
       wide_range: isWideRange,
       amount_x: finalAmountX,
       amount_y: finalAmountY,
+      entry_tier: entry_tier ?? signalSnapshot?.entry_tier ?? null,
       txs: txHashes,
     };
   } catch (error) {

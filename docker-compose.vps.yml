@@ -1,0 +1,48 @@
+# VPS: og-meridian — persistent data in meridian-data/
+#
+# First deploy on server:
+#   mkdir -p meridian-data/logs
+#   cp user-config.example.json meridian-data/user-config.json
+#   # seed empty JSON files (Docker creates directories if missing — never skip this)
+#   for f in state.json lessons.json pool-memory.json strategy-library.json \
+#            decision-log.json signal-weights.json hivemind-cache.json \
+#            smart-wallets.json token-blacklist.json dev-blocklist.json; do
+#     test -f meridian-data/$f || echo '{}' > meridian-data/$f
+#   done
+#   docker compose -f docker-compose.vps.yml up -d --build
+#
+# Container name: Meridian
+name: og-meridian
+
+services:
+  meridian:
+    build: .
+    container_name: Meridian
+    restart: unless-stopped
+    env_file:
+      - .env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    stdin_open: true
+    tty: true
+    volumes:
+      - ./meridian-data/state.json:/app/state.json
+      - ./meridian-data/lessons.json:/app/lessons.json
+      - ./meridian-data/pool-memory.json:/app/pool-memory.json
+      - ./meridian-data/strategy-library.json:/app/strategy-library.json
+      - ./meridian-data/user-config.json:/app/user-config.json
+      - ./meridian-data/decision-log.json:/app/decision-log.json
+      - ./meridian-data/signal-weights.json:/app/signal-weights.json
+      - ./meridian-data/hivemind-cache.json:/app/hivemind-cache.json
+      - ./meridian-data/smart-wallets.json:/app/smart-wallets.json
+      - ./meridian-data/token-blacklist.json:/app/token-blacklist.json
+      - ./meridian-data/dev-blocklist.json:/app/dev-blocklist.json
+      - ./meridian-data/logs:/app/logs
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1536M
+        reservations:
+          cpus: "0.25"
+          memory: 512M

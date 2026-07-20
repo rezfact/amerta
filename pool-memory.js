@@ -8,7 +8,7 @@
 import fs from "fs";
 import { log } from "./logger.js";
 import { config } from "./config.js";
-
+import { evaluateDynamicReentry } from "./pool-reentry.js";
 import { repoPath } from "./repo-root.js";
 
 const POOL_MEMORY_FILE = repoPath("pool-memory.json");
@@ -41,6 +41,18 @@ function save(data) {
 function isOorCloseReason(reason) {
   const text = String(reason || "").trim().toLowerCase();
   return text === "oor" || text.includes("out of range") || text.includes("oor");
+}
+
+/** Static cooldowns from close outcomes — dynamic reentry must not bypass these. */
+function isStrictCooldownReason(reason) {
+  const text = String(reason || "").trim().toLowerCase();
+  if (!text) return false;
+  return (
+    text.includes("low yield") ||
+    text.includes("oor close") ||
+    text.includes("repeated oor") ||
+    text.includes("repeat fee-generating")
+  );
 }
 
 function isAdjustedWinRateExcludedReason(reason) {
@@ -223,23 +235,125 @@ export function recordPoolDeploy(poolAddress, deployData) {
   log("pool-memory", `Recorded deploy for ${entry.name} (${poolAddress.slice(0, 8)}): PnL ${deploy.pnl_pct}%`);
 }
 
-export function isPoolOnCooldown(poolAddress) {
-  if (!poolAddress) return false;
-  const db = load();
-  const entry = db[poolAddress];
-  if (!entry?.cooldown_until) return false;
-  return new Date(entry.cooldown_until) > new Date();
+function getLastClosedDeploy(entry) {
+  if (!entry?.deploys?.length) return null;
+  return entry.deploys[entry.deploys.length - 1];
 }
 
-export function isBaseMintOnCooldown(baseMint) {
-  if (!baseMint) return false;
+function getLatestCloseForBaseMint(db, baseMint) {
+  if (!baseMint) return null;
+  let latestAt = null;
+  for (const entry of Object.values(db)) {
+    if (entry?.base_mint !== baseMint) continue;
+    const closedAt = getLastClosedDeploy(entry)?.closed_at;
+    if (!closedAt) continue;
+    if (!latestAt || new Date(closedAt) > new Date(latestAt)) latestAt = closedAt;
+  }
+  return latestAt;
+}
+
+/**
+ * Whether redeploy is allowed given static cooldown + dynamic reentry rules.
+ */
+export function getPoolRedeployDecision(poolAddress, priceChange1h = null) {
+  if (!poolAddress) return { allowed: true, reason: null };
+
+  const db = load();
+  const entry = db[poolAddress];
+  if (!entry) return { allowed: true, reason: null };
+
+  const staticActive = entry.cooldown_until && new Date(entry.cooldown_until) > new Date();
+  if (staticActive && isStrictCooldownReason(entry.cooldown_reason)) {
+    return { allowed: false, reason: entry.cooldown_reason || "pool cooldown active" };
+  }
+
+  const last = getLastClosedDeploy(entry);
+  // Missing 1h price must not silently bypass momentum gates in the 1–12h window.
+  const reentryOpts = { requirePriceInWindow: true };
+  const dynamic = evaluateDynamicReentry(last?.closed_at, priceChange1h, config.management, reentryOpts);
+
+  if (config.management.dynamicReentryEnabled === false) {
+    if (staticActive) {
+      return { allowed: false, reason: entry.cooldown_reason || "pool cooldown active" };
+    }
+    return { allowed: true, reason: null };
+  }
+
+  if (!dynamic.allowed) {
+    return { allowed: false, reason: dynamic.reason };
+  }
+
+  if (dynamic.reason?.includes("reentry allowed")) {
+    return { allowed: true, reason: dynamic.reason };
+  }
+
+  if (staticActive) {
+    return { allowed: false, reason: entry.cooldown_reason || "pool cooldown active" };
+  }
+
+  return { allowed: true, reason: null };
+}
+
+export function getBaseMintRedeployDecision(baseMint, priceChange1h = null) {
+  if (!baseMint) return { allowed: true, reason: null };
+
   const db = load();
   const now = new Date();
-  return Object.values(db).some((entry) =>
-    entry?.base_mint === baseMint &&
-    entry?.base_mint_cooldown_until &&
-    new Date(entry.base_mint_cooldown_until) > now
-  );
+  let staticReason = null;
+  for (const entry of Object.values(db)) {
+    if (entry?.base_mint !== baseMint) continue;
+    if (entry.base_mint_cooldown_until && new Date(entry.base_mint_cooldown_until) > now) {
+      staticReason = entry.base_mint_cooldown_reason || "token cooldown active";
+      break;
+    }
+  }
+
+  if (staticReason && isStrictCooldownReason(staticReason)) {
+    return { allowed: false, reason: staticReason };
+  }
+
+  const latestClose = getLatestCloseForBaseMint(db, baseMint);
+  const reentryOpts = { requirePriceInWindow: true };
+  const dynamic = evaluateDynamicReentry(latestClose, priceChange1h, config.management, reentryOpts);
+
+  if (config.management.dynamicReentryEnabled === false) {
+    return staticReason
+      ? { allowed: false, reason: staticReason }
+      : { allowed: true, reason: null };
+  }
+
+  if (!dynamic.allowed) {
+    return { allowed: false, reason: dynamic.reason };
+  }
+
+  if (dynamic.reason?.includes("reentry allowed")) {
+    return { allowed: true, reason: dynamic.reason };
+  }
+
+  if (staticReason) {
+    return { allowed: false, reason: staticReason };
+  }
+
+  return { allowed: true, reason: null };
+}
+
+export function isPoolOnCooldown(poolAddress, priceChange1h = null) {
+  return !getPoolRedeployDecision(poolAddress, priceChange1h).allowed;
+}
+
+export function isBaseMintOnCooldown(baseMint, priceChange1h = null) {
+  return !getBaseMintRedeployDecision(baseMint, priceChange1h).allowed;
+}
+
+/** Human-readable block reason for screening logs. */
+export function getPoolReentryBlockReason(poolAddress, priceChange1h = null) {
+  const decision = getPoolRedeployDecision(poolAddress, priceChange1h);
+  return decision.allowed ? null : decision.reason;
+}
+
+export function getBaseMintReentryBlockReason(baseMint, priceChange1h = null) {
+  const decision = getBaseMintRedeployDecision(baseMint, priceChange1h);
+  return decision.allowed ? null : decision.reason;
 }
 
 // ─── Read ──────────────────────────────────────────────────────

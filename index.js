@@ -3,13 +3,27 @@ import cron from "node-cron";
 import readline from "readline";
 import path from "path";
 import { fileURLToPath } from "url";
-import { agentLoop } from "./agent.js";
+import { agentLoop, warmScreeningLlmCache } from "./agent.js";
+import { buildScreeningDynamicContext, buildScreeningCycleSteps } from "./prompt.js";
+import { SCREENING_ONLY_HELP } from "./llm-provider.js";
 import { log } from "./logger.js";
 import { getMyPositions, closePosition, getActiveBin } from "./tools/dlmm.js";
 import { getWalletBalances } from "./tools/wallet.js";
 import { getTopCandidates, degenScore } from "./tools/screening.js";
 import { config, reloadScreeningThresholds, computeDeployAmount } from "./config.js";
-import { evolveThresholds, getPerformanceSummary } from "./lessons.js";
+import { getMomentumVolatilityRejectReasons, getVolumeTrendRejectReasons, parse1hPriceChangePct } from "./screening-guards.js";
+import { getPoolReentryBlockReason, getBaseMintReentryBlockReason, recordPositionSnapshot, recallForPool, addPoolNote } from "./pool-memory.js";
+import { getScreeningCooldownRemainingMs, isScreeningCooldownActive } from "./screening-cooldown.js";
+import {
+  beginScreeningDeployGuard,
+  setScreeningDeployAllowlist,
+  clearScreeningDeployGuard,
+} from "./screening-allowlist.js";
+import {
+  shouldSkipOpportunityTrigger,
+  recordOpportunityTrigger,
+} from "./opportunity-dedup.js";
+import { evolveThresholds, getPerformanceSummary, getLessonsForPrompt } from "./lessons.js";
 import { executeTool, registerCronRestarter } from "./tools/executor.js";
 import {
   startPolling,
@@ -27,13 +41,13 @@ import {
 import { generateBriefing } from "./briefing.js";
 import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, updatePnlAndCheckExits, confirmPeak, registerExitSignal } from "./state.js";
 import { getActiveStrategy } from "./strategy-library.js";
-import { recordPositionSnapshot, recallForPool, addPoolNote } from "./pool-memory.js";
 import { checkSmartWalletsOnPool } from "./smart-wallets.js";
 import { getTokenNarrative, getTokenInfo } from "./tools/token.js";
 import { stageSignals } from "./signal-tracker.js";
 import { getWeightsSummary } from "./signal-weights.js";
 import { bootstrapHiveMind, ensureAgentId, getHiveMindPullMode, isHiveMindEnabled, pullHiveMindLessons, pullHiveMindPresets, registerHiveMindAgent, startHiveMindBackgroundSync } from "./hivemind.js";
 import { appendDecision } from "./decision-log.js";
+import { classifyCandidateTier } from "./strategy-tiers.js";
 
 import { REPO_ROOT, repoPath } from "./repo-root.js";
 
@@ -49,10 +63,19 @@ if (isMain) {
     log("startup_warn", `process.cwd() differs from repo root — use "npm run pm2:start" (not "pm2 start index.js" from another directory)`);
   }
   log("startup", `Mode: ${process.env.DRY_RUN === "true" ? "DRY RUN" : "LIVE"}`);
+  log("startup", `Strategy profile: ${config.strategyProfile.name} (${config.strategyProfile.preset})`);
+  if (config.coreSatellite.enabled) {
+    log(
+      "startup",
+      `Allocation: Core ${config.management.deployAmountSol} SOL (fee ${config.coreSatellite.coreMinFeeTvlRatio}-${config.coreSatellite.maxFeeTvlRatio}, vol ≤${config.coreSatellite.coreMaxVolatility}, organic ≥${config.coreSatellite.coreMinOrganic}) | Satellite ${config.coreSatellite.satelliteAmountSol} SOL`,
+    );
+  }
   log("startup", `Model: ${process.env.LLM_MODEL || "hermes-3-405b"}`);
+  if (config.llm.llmScreeningOnly) log("startup", "LLM mode: screening-only (management/GENERAL chat blocked)");
   ensureAgentId();
   bootstrapHiveMind().catch((error) => log("hivemind_warn", `Bootstrap failed: ${error.message}`));
   startHiveMindBackgroundSync();
+  warmScreeningLlmCache().catch(() => {});
 }
 
 const TP_PCT = config.management.takeProfitPct;
@@ -189,16 +212,22 @@ async function executeManagementActions(actionPositions, actionMap, { liveMessag
 
   // INSTRUCTION positions need the LLM to evaluate the free-text condition.
   if (instructionPositions.length > 0) {
-    log("cron", `Management: ${instructionPositions.length} instruction position(s) — invoking LLM [model: ${config.llm.managementModel}]`);
-    const actionBlocks = instructionPositions.map((p) => [
-      `POSITION: ${p.pair} (${p.position})`,
-      `  pool: ${p.pool}`,
-      `  pnl_pct: ${p.pnl_pct}% | unclaimed_fees: ${cur}${p.unclaimed_fees_usd} | value: ${cur}${p.total_value_usd} | fee_per_tvl_24h: ${p.fee_per_tvl_24h ?? "?"}%`,
-      `  bins: lower=${p.lower_bin} upper=${p.upper_bin} active=${p.active_bin} | oor_minutes: ${p.minutes_out_of_range ?? 0}`,
-      `  instruction: "${p.instruction}"`,
-    ].join("\n")).join("\n\n");
+    if (config.llm.llmScreeningOnly) {
+      log("cron", `Management: ${instructionPositions.length} instruction position(s) — skipped (llmScreeningOnly)`);
+      for (const p of instructionPositions) {
+        lines.push(`${p.pair}: HOLD (note saved — auto-eval disabled; use /close or wait for deterministic rules)`);
+      }
+    } else {
+      log("cron", `Management: ${instructionPositions.length} instruction position(s) — invoking LLM [model: ${config.llm.managementModel}]`);
+      const actionBlocks = instructionPositions.map((p) => [
+        `POSITION: ${p.pair} (${p.position})`,
+        `  pool: ${p.pool}`,
+        `  pnl_pct: ${p.pnl_pct}% | unclaimed_fees: ${cur}${p.unclaimed_fees_usd} | value: ${cur}${p.total_value_usd} | fee_per_tvl_24h: ${p.fee_per_tvl_24h ?? "?"}%`,
+        `  bins: lower=${p.lower_bin} upper=${p.upper_bin} active=${p.active_bin} | oor_minutes: ${p.minutes_out_of_range ?? 0}`,
+        `  instruction: "${p.instruction}"`,
+      ].join("\n")).join("\n\n");
 
-    const { content } = await agentLoop(`
+      const { content } = await agentLoop(`
 INSTRUCTION EVALUATION — ${instructionPositions.length} position(s)
 
 ${actionBlocks}
@@ -208,11 +237,12 @@ For each position, evaluate the instruction condition against the live data:
 - If NOT met → HOLD, do nothing.
 
 After evaluating, write a brief one-line result per position.
-    `, config.llm.maxSteps, [], "MANAGER", config.llm.managementModel, 2048, {
-      onToolStart: async ({ name }) => { await liveMessage?.toolStart(name); },
-      onToolFinish: async ({ name, result, success }) => { await liveMessage?.toolFinish(name, result, success); },
-    });
-    if (content) lines.push(content);
+      `, config.llm.maxSteps, [], "MANAGER", config.llm.managementModel, 2048, {
+        onToolStart: async ({ name }) => { await liveMessage?.toolStart(name); },
+        onToolFinish: async ({ name, result, success }) => { await liveMessage?.toolFinish(name, result, success); },
+      });
+      if (content) lines.push(content);
+    }
   }
 
   return lines.join("\n");
@@ -364,11 +394,25 @@ export async function runScreeningCycle({ silent = false } = {}) {
   }
   _screeningBusy = true; // set immediately — prevents TOCTOU race with concurrent callers
   _screeningLastTriggered = Date.now();
+  let screenReport = null;
+
+  if (isScreeningCooldownActive()) {
+    const waitMin = Math.ceil(getScreeningCooldownRemainingMs() / 60_000);
+    log("cron", `Screening skipped — post-loss cooldown (${waitMin}m remaining)`);
+    screenReport = `Screening skipped — post-loss cooldown (${waitMin}m remaining after stop-loss close).`;
+    appendDecision({
+      type: "skip",
+      actor: "SCREENER",
+      summary: "Screening skipped",
+      reason: `Post-loss cooldown (${waitMin}m remaining)`,
+    });
+    _screeningBusy = false;
+    return screenReport;
+  }
 
   // Hard guards — don't even run the agent if preconditions aren't met
   let prePositions, preBalance;
   let liveMessage = null;
-  let screenReport = null;
   try {
     [prePositions, preBalance] = await Promise.all([getMyPositions({ force: true }), getWalletBalances()]);
     if (prePositions.total_positions >= config.risk.maxPositions) {
@@ -383,7 +427,10 @@ export async function runScreeningCycle({ silent = false } = {}) {
       _screeningBusy = false;
       return screenReport;
     }
-    const minRequired = config.management.deployAmountSol + config.management.gasReserve;
+    const minimumPositionAmount = config.coreSatellite.enabled
+      ? Math.min(config.management.deployAmountSol, config.coreSatellite.satelliteAmountSol)
+      : config.management.deployAmountSol;
+    const minRequired = minimumPositionAmount + config.management.gasReserve;
     const isDryRun = process.env.DRY_RUN === "true";
     if (!isDryRun && preBalance.sol < minRequired) {
       log("cron", `Screening skipped — insufficient SOL (${preBalance.sol.toFixed(3)} < ${minRequired} needed for deploy + gas)`);
@@ -408,17 +455,29 @@ export async function runScreeningCycle({ silent = false } = {}) {
   }
   timers.screeningLastRun = Date.now();
   log("cron", `Starting screening cycle [model: ${config.llm.screeningModel}]`);
+  beginScreeningDeployGuard();
   try {
     // Reuse pre-fetched balance — no extra RPC call needed
     const currentBalance = preBalance;
-    const deployAmount = computeDeployAmount(currentBalance.sol);
-    log("cron", `Computed deploy amount: ${deployAmount} SOL (wallet: ${currentBalance.sol} SOL)`);
+    const coreDeployAmount = computeDeployAmount(currentBalance.sol);
+    log(
+      "cron",
+      `Computed Core deploy: ${coreDeployAmount} SOL | Satellite: ${config.coreSatellite.satelliteAmountSol} SOL (wallet: ${currentBalance.sol} SOL)`,
+    );
 
     // Load active strategy
     const activeStrategy = getActiveStrategy();
     const deployStrategy = config.strategy.strategy;
-    const strategyBlock = `DEPLOY STRATEGY: ${deployStrategy} (from config) | bins_above: 0 (FIXED — never change) | deposit: SOL only (amount_y, amount_x=0)`
-      + (activeStrategy ? `\nSTRATEGY CONTEXT: ${activeStrategy.name} — entry: ${activeStrategy.entry?.condition || "n/a"} | exit: ${activeStrategy.exit?.notes || "n/a"} | best for: ${activeStrategy.best_for}` : "");
+    const usePctRange = Number(config.strategy.deployDownsidePct ?? 0) > 0 || Number(config.strategy.deployUpsidePct ?? 0) > 0;
+    let strategyBlock = usePctRange
+      ? `DEPLOY STRATEGY: ${deployStrategy} (from config) | range: ${Number(config.strategy.deployDownsidePct)}% below / ${Number(config.strategy.deployUpsidePct)}% above | deposit: SOL only (amount_y, amount_x=0)`
+      : `DEPLOY STRATEGY: ${deployStrategy} (from config) | bins_above: 0 (FIXED — never change) | deposit: SOL only (amount_y, amount_x=0)`;
+    if (activeStrategy) {
+      strategyBlock += `\nSTRATEGY CONTEXT: ${activeStrategy.name} — entry: ${activeStrategy.entry?.condition || "n/a"} | exit: ${activeStrategy.exit?.notes || "n/a"} | best for: ${activeStrategy.best_for}`;
+    }
+    if (config.coreSatellite.enabled) {
+      strategyBlock += `\nALLOCATION: Core=${coreDeployAmount} SOL | Reduced Satellite=${config.coreSatellite.satelliteAmountSol} SOL. Use each candidate's approved tier and amount exactly.`;
+    }
 
     // Fetch top candidates, then recon each sequentially with a small delay to avoid 429s
     const topCandidates = await getTopCandidates({ limit: 10 }).catch(() => null);
@@ -445,7 +504,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
 
     // Hard filters after token recon — block launchpads and excessive Jupiter bot holders
     const filteredOut = [];
-    const passing = allCandidates.filter(({ pool, ti }) => {
+    const basePassing = allCandidates.filter(({ pool, ti }) => {
       const launchpad = ti?.launchpad ?? null;
       if (launchpad && config.screening.allowedLaunchpads?.length > 0 && !config.screening.allowedLaunchpads.includes(launchpad)) {
         log("screening", `Skipping ${pool.name} — launchpad ${launchpad} not in allow-list`);
@@ -464,8 +523,48 @@ export async function runScreeningCycle({ silent = false } = {}) {
         filteredOut.push({ name: pool.name, reason: `bot holders ${botPct}% > ${maxBotHoldersPct}%` });
         return false;
       }
+      for (const reason of getMomentumVolatilityRejectReasons({ pool, ti, volatility: pool.volatility }, config.screening)) {
+        log("screening", `Momentum filter: dropped ${pool.name} — ${reason}`);
+        filteredOut.push({ name: pool.name, reason });
+        return false;
+      }
+      for (const reason of getVolumeTrendRejectReasons(pool, config.screening)) {
+        log("screening", `Volume trend filter: dropped ${pool.name} — ${reason}`);
+        filteredOut.push({ name: pool.name, reason });
+        return false;
+      }
+      const priceChange1h = parse1hPriceChangePct(ti);
+      const reentryBlock =
+        getPoolReentryBlockReason(pool.pool, priceChange1h)
+        || getBaseMintReentryBlockReason(pool.base?.mint || ti?.mint, priceChange1h);
+      if (reentryBlock) {
+        log("screening", `Reentry filter: dropped ${pool.name} — ${reentryBlock}`);
+        filteredOut.push({ name: pool.name, reason: reentryBlock });
+        return false;
+      }
       return true;
     });
+
+    const passing = [];
+    for (const candidate of basePassing) {
+      const allocation = classifyCandidateTier(
+        candidate.pool,
+        coreDeployAmount,
+        config.coreSatellite,
+      );
+      if (!allocation.eligible) {
+        log(
+          "screening",
+          `Allocation filter: dropped ${candidate.pool.name} — ${allocation.reason}`,
+        );
+        filteredOut.push({
+          name: candidate.pool.name,
+          reason: allocation.reason,
+        });
+        continue;
+      }
+      passing.push({ ...candidate, allocation });
+    }
 
     if (passing.length === 0) {
       const combined = filteredOut.length > 0 ? filteredOut : earlyFilteredExamples;
@@ -521,7 +620,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
     );
 
     // Build compact candidate blocks
-    const candidateBlocks = passing.map(({ pool, sw, n, ti, mem }, i) => {
+    const candidateBlocks = passing.map(({ pool, sw, n, ti, mem, allocation }, i) => {
       const botPct = ti?.audit?.bot_holders_pct ?? "?";
       const top10Pct = ti?.audit?.top_holders_pct ?? "?";
       const feesSol = ti?.global_fees_sol ?? "?";
@@ -536,6 +635,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
 
       const block = [
         `POOL: ${pool.name} (${pool.pool})`,
+        `  allocation: tier=${allocation.tier.toUpperCase()}, approved_deploy=${allocation.amountSol} SOL`,
         `  metrics: bin_step=${pool.bin_step}, fee_pct=${pool.fee_pct}%, fee_tvl=${pool.fee_active_tvl_ratio}, vol=$${pool.volume_window}, tvl=$${pool.tvl ?? pool.active_tvl}, volatility_${pool.volatility_timeframe || "30m"}=${pool.volatility}, mcap=$${pool.mcap}, organic=${pool.organic_score}${pool.token_age_hours != null ? `, age=${pool.token_age_hours}h` : ""}`,
         `  audit: top10=${top10Pct}%, bots=${botPct}%, fees=${feesSol}SOL${launchpad ? `, launchpad=${launchpad}` : ""}`,
         pvpLine,
@@ -546,94 +646,52 @@ export async function runScreeningCycle({ silent = false } = {}) {
         mem ? `  memory_untrusted: ${sanitizeUntrustedPromptText(mem, 500)}` : null,
       ].filter(Boolean).join("\n");
 
-      // Stage signals for Darwinian weighting — captured before LLM decides
-      if (config.darwin?.enabled) {
-        const baseMint = pool.base?.mint || pool.base_mint || ti?.mint || null;
-        stageSignals(pool.pool, {
-          base_mint:             baseMint,
-          organic_score:         pool.organic_score         ?? null,
-          fee_tvl_ratio:         pool.fee_active_tvl_ratio  ?? null,
-          volume:                pool.volume_window         ?? null,
-          mcap:                  pool.mcap                  ?? null,
-          holder_count:          ti?.holders                ?? null,
-          smart_wallets_present: (sw?.in_pool?.length ?? 0) > 0,
-          narrative_quality:     n?.narrative ? "present" : "absent",
-          volatility:            pool.volatility            ?? null,
-        });
-      }
+      // Captured before LLM decides; tier metadata is also persisted on deploy.
+      const baseMint = pool.base?.mint || pool.base_mint || ti?.mint || null;
+      stageSignals(pool.pool, {
+        base_mint:             baseMint,
+        organic_score:         pool.organic_score         ?? null,
+        fee_tvl_ratio:         pool.fee_active_tvl_ratio  ?? null,
+        volume:                pool.volume_window         ?? null,
+        mcap:                  pool.mcap                  ?? null,
+        holder_count:          ti?.holders                ?? null,
+        smart_wallets_present: (sw?.in_pool?.length ?? 0) > 0,
+        narrative_quality:     n?.narrative ? "present" : "absent",
+        volatility:            pool.volatility            ?? null,
+        entry_tier:            allocation.tier,
+        approved_amount_sol:   allocation.amountSol,
+      });
 
       return block;
     });
 
+    const approvedPools = passing.map(({ pool, allocation }) => ({
+      poolAddress: pool.pool,
+      tier: allocation.tier,
+      amountSol: allocation.amountSol,
+      organicScore: allocation.metrics.organicScore,
+    }));
+    setScreeningDeployAllowlist(approvedPools);
+    log("screening", `${passing.length} candidate(s) passed filters: ${passing.map(({ pool }) => pool.name).join(", ")}`);
+
     const weightsSummary = config.darwin?.enabled ? getWeightsSummary() : null;
+    const screeningDynamic = buildScreeningDynamicContext({
+      lessons: getLessonsForPrompt({ agentType: "SCREENER" }),
+      weightsSummary,
+    });
+    const screeningSteps = buildScreeningCycleSteps();
 
     let deployAttempted = false;
     let deploySucceeded = false;
     const { content } = await agentLoop(`
-SCREENING CYCLE
+${screeningDynamic}SCREENING CYCLE
 ${strategyBlock}
-Positions: ${prePositions.total_positions}/${config.risk.maxPositions} | SOL: ${currentBalance.sol.toFixed(3)} | Deploy: ${deployAmount} SOL
+Positions: ${prePositions.total_positions}/${config.risk.maxPositions} | SOL: ${currentBalance.sol.toFixed(3)} | Core: ${coreDeployAmount} SOL | Satellite: ${config.coreSatellite.satelliteAmountSol} SOL
 
 PRE-LOADED CANDIDATES (${passing.length} pools):
 ${candidateBlocks.join("\n\n")}
 
-STEPS:
-1. Decide if any candidate is actually worth deploying. One surviving candidate is not automatically good enough.
-2. Pick the best candidate based on narrative quality, smart wallets, and pool metrics.
-3. Call deploy_position (active_bin is pre-fetched above — no need to call get_active_bin).
-   bins_below = round(${config.strategy.minBinsBelow} + (candidate volatility/5)*(${config.strategy.maxBinsBelow - config.strategy.minBinsBelow})) clamped to [${config.strategy.minBinsBelow},${config.strategy.maxBinsBelow}].
-   pass deploy_position.volatility = the candidate volatility value.
-   For single-side SOL deploys, do not invent upside:
-   set amount_y only, keep amount_x = 0, keep bins_above = 0, and let the upper bin stay at the active bin.
-4. Report in this exact format (no tables, no extra sections):
-   🚀 DEPLOYED
-
-   <pool name>
-   <pool address>
-
-   ◎ <deploy amount> SOL | <strategy> | bin <active_bin>
-   Range: <minPrice> → <maxPrice>
-   Range cover: <downside %> downside | <upside %> upside | <total width %> total
-
-   IMPORTANT:
-   - Do NOT calculate the range percentages yourself.
-   - Use the actual deploy_position tool result:
-     range_coverage.downside_pct
-     range_coverage.upside_pct
-     range_coverage.width_pct
-
-   MARKET
-   Fee/TVL: <x>%
-   Volume: $<x>
-   TVL: $<x>
-   Volatility: <x>
-   Organic: <x>
-   Mcap: $<x>
-   Age: <x>h
-
-   AUDIT
-   Top10: <x>%
-   Bots: <x>%
-   Fees paid: <x> SOL
-   Smart wallets: <names or none>
-
-   WHY THIS WON
-   <2-4 concise sentences on why this pool won, key risks, and why it still beat the alternatives>
-5. If no pool qualifies, report in this exact format instead:
-   ⛔ NO DEPLOY
-
-   Cycle finished with no valid entry.
-
-   BEST LOOKING CANDIDATE
-   <name or none>
-
-   WHY SKIPPED
-   <2-4 concise sentences explaining why nothing was good enough>
-
-   REJECTED
-   <short flat list of top candidate names and why they were skipped>
-IMPORTANT:
-- Keep the whole report compact and highly scannable for Telegram.
+${screeningSteps}
       `, config.llm.maxSteps, [], "SCREENER", config.llm.screeningModel, 2048, {
         onToolStart: async ({ name }) => {
           if (name === "deploy_position") deployAttempted = true;
@@ -667,6 +725,7 @@ IMPORTANT:
     log("cron_error", `Screening cycle failed: ${error.message}`);
     screenReport = `Screening cycle failed: ${error.message}`;
   } finally {
+    clearScreeningDeployGuard();
     _screeningBusy = false;
     if (!silent && telegramEnabled()) {
       if (screenReport) {
@@ -771,11 +830,10 @@ Summarize the current portfolio health, total fees earned, and performance of al
   let opportunityPollInterval = null;
   if (config.opportunity.enabled) {
     const oppMs = Math.max(15, Number(config.opportunity.pollIntervalSec ?? 45)) * 1000;
-    const oppCooldownMs = 5 * 60 * 1000; // don't re-trigger the deploy LLM more than every 5m
     let _opportunityPollBusy = false;
     opportunityPollInterval = setInterval(async () => {
       if (_screeningBusy || _managementBusy || _opportunityPollBusy) return;
-      if (Date.now() - _screeningLastTriggered < oppCooldownMs) return;
+      if (isScreeningCooldownActive()) return;
       _opportunityPollBusy = true;
       try {
         const [positions, balance] = await Promise.all([
@@ -783,7 +841,10 @@ Summarize the current portfolio health, total fees earned, and performance of al
           getWalletBalances().catch(() => null),
         ]);
         if (!positions || (positions.total_positions ?? 0) >= config.risk.maxPositions) return;
-        const minRequired = config.management.deployAmountSol + config.management.gasReserve;
+        const minimumPositionAmount = config.coreSatellite.enabled
+          ? Math.min(config.management.deployAmountSol, config.coreSatellite.satelliteAmountSol)
+          : config.management.deployAmountSol;
+        const minRequired = minimumPositionAmount + config.management.gasReserve;
         if (process.env.DRY_RUN !== "true" && (!balance || balance.sol < minRequired)) return;
 
         const top = await getTopCandidates({ limit: config.opportunity.limit }).catch(() => null);
@@ -809,11 +870,28 @@ Summarize the current portfolio health, total fees earned, and performance of al
         }
         if (!trigger) return;
 
+        const dedupMin = Number(config.opportunity.dedupCooldownMin ?? 30);
+        if (shouldSkipOpportunityTrigger(trigger.c, dedupMin)) {
+          return;
+        }
+
         const smartTag = trigger.smart.length
           ? ` + smart wallet [${trigger.smart.map((w) => w.name || w.address?.slice(0, 4)).join(", ")}] (bar lowered ${minScore}→${floor})`
           : "";
         log("cron", `[Opportunity] ${trigger.c.name} degen ${trigger.s.toFixed(1)} >= ${trigger.smart.length ? floor : minScore}${smartTag} — triggering screening deploy decision`);
-        runScreeningCycle({ silent: true }).catch((e) => log("cron_error", `Opportunity-triggered screening failed: ${e.message}`));
+        // Record only after a real screening attempt (not pre-check skips), so transient
+        // failures / cooldown skips don't mute the mint for dedupCooldownMin.
+        runScreeningCycle({ silent: true })
+          .then((report) => {
+            if (
+              report != null
+              && !/^Screening skipped/i.test(report)
+              && !/^Screening pre-check/i.test(report)
+            ) {
+              recordOpportunityTrigger(trigger.c);
+            }
+          })
+          .catch((e) => log("cron_error", `Opportunity-triggered screening failed: ${e.message}`));
       } catch (e) {
         log("cron_error", `Opportunity poll failed: ${e.message}`);
       } finally {
@@ -1342,8 +1420,30 @@ async function deployLatestCandidate(index) {
       throw new Error(`NO DEPLOY: only cached candidate ${candidate.name} is not worth deploying — ${skipReason}`);
     }
   }
-  const deployAmount = computeDeployAmount((await getWalletBalances()).sol);
+  const wallet = await getWalletBalances();
+  const coreDeployAmount = computeDeployAmount(wallet.sol);
+  const allocation = classifyCandidateTier(
+    candidate,
+    coreDeployAmount,
+    config.coreSatellite,
+  );
+  if (!allocation.eligible) {
+    throw new Error(
+      `NO DEPLOY: ${candidate.name} does not qualify for Core or Satellite — ${allocation.reason}`,
+    );
+  }
+  const deployAmount = allocation.amountSol;
   const binsBelow = computeBinsBelow(candidate.volatility);
+  stageSignals(candidate.pool, {
+    base_mint: candidate.base?.mint || candidate.base_mint || null,
+    organic_score: candidate.organic_score ?? null,
+    fee_tvl_ratio: candidate.fee_active_tvl_ratio ?? candidate.fee_tvl_ratio ?? null,
+    volume: candidate.volume_window ?? null,
+    mcap: candidate.mcap ?? null,
+    volatility: candidate.volatility ?? null,
+    entry_tier: allocation.tier,
+    approved_amount_sol: deployAmount,
+  });
   const result = await executeTool("deploy_position", {
     pool_address: candidate.pool,
     amount_y: deployAmount,
@@ -1357,12 +1457,13 @@ async function deployLatestCandidate(index) {
     volatility: candidate.volatility,
     fee_tvl_ratio: candidate.fee_active_tvl_ratio ?? candidate.fee_tvl_ratio,
     organic_score: candidate.organic_score,
+    entry_tier: allocation.tier,
     initial_value_usd: candidate.tvl ?? candidate.active_tvl ?? null,
   });
   if (result?.success === false || result?.error) {
     throw new Error(result.error || "Deploy failed");
   }
-  return { result, candidate, deployAmount, binsBelow };
+  return { result, candidate, deployAmount, binsBelow, allocation };
 }
 
 function appendHistory(userMsg, assistantMsg) {
@@ -1534,7 +1635,10 @@ async function telegramHandler(msg) {
       if (idx < 0 || idx >= positions.length) { await sendMessage("Invalid number. Use /positions first."); return; }
       const pos = positions[idx];
       setPositionInstruction(pos.position, note);
-      await sendMessage(`✅ Note set for ${pos.pair}:\n"${note}"`);
+      const screeningOnlyNote = config.llm.llmScreeningOnly
+        ? "\n\nℹ️ Screening-only mode: note saved but not auto-evaluated. Use /close or wait for deterministic rules."
+        : "";
+      await sendMessage(`✅ Note set for ${pos.pair}:\n"${note}"${screeningOnlyNote}`);
     } catch (e) { await sendMessage(`Error: ${e.message}`).catch(() => {}); }
     return;
   }
@@ -1577,14 +1681,14 @@ async function telegramHandler(msg) {
   if (deployMatch) {
     try {
       const idx = parseInt(deployMatch[1]) - 1;
-      const { candidate, result, deployAmount, binsBelow } = await deployLatestCandidate(idx);
+      const { candidate, result, deployAmount, binsBelow, allocation } = await deployLatestCandidate(idx);
       const coverage = result.range_coverage
         ? `Range: ${fmtPct(result.range_coverage.downside_pct)} downside | ${fmtPct(result.range_coverage.upside_pct)} upside`
         : `Strategy: ${config.strategy.strategy} | binsBelow: ${binsBelow}`;
       await sendMessage([
         `✅ Deployed ${candidate.name}`,
         `Pool: ${candidate.pool}`,
-        `Amount: ${deployAmount} SOL`,
+        `Amount: ${deployAmount} SOL (${allocation.tier.toUpperCase()})`,
         coverage,
         `Position: ${result.position || "n/a"}`,
         result.txs?.length ? `Tx: ${result.txs[0]}` : null,
@@ -1643,6 +1747,11 @@ async function telegramHandler(msg) {
     } catch (e) {
       await sendMessage(`HiveMind error: ${e.message}`).catch(() => {});
     }
+    return;
+  }
+
+  if (config.llm.llmScreeningOnly) {
+    await sendMessage(SCREENING_ONLY_HELP).catch(() => {});
     return;
   }
 
@@ -2006,6 +2115,10 @@ Focus on: hold duration, entry/exit timing, what win rates look like, whether sc
     }
 
     // ── Free-form chat ───────────────────────
+    if (config.llm.llmScreeningOnly) {
+      console.log(`\n${SCREENING_ONLY_HELP}\n`);
+      return;
+    }
     await runBusy(async () => {
       log("user", input);
       const { content } = await agentLoop(input, config.llm.maxSteps, sessionHistory, "GENERAL", config.llm.generalModel, null, { interactive: true });
